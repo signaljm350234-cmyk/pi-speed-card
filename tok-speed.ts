@@ -16,12 +16,12 @@
  *   攒包 = 网关把整段流攒完再一次吐完时，速率只能按整段请求窗口算（加 ≈ 前缀）
  *
  * 命令
- *   /speed              最近一次 + 本会话累计 + 速率趋势柱状图
+ *   /speed              最近一次 + 本会话累计 + 最近 12 轮速率条形图
  *   /speed on|off|toggle 显隐卡片
  *   /speed clear        清空持久化的测速历史
  *
  * 历史：每轮完成后写一行到 ~/.pi/agent/llm-speed-history.jsonl（跨会话），
- * 卡片在空闲时显示最近几轮的迷你趋势线，/speed 显示柱状图。
+ * 卡片在空闲时显示最近几轮的迷你趋势线，/speed 显示水平条形图（每行一轮+精确值）。
  */
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -143,35 +143,23 @@ function sparkFromRates(rates: number[], maxWidth: number): string {
 		.join("");
 }
 
-/**
- * 多行柱状图：每列一轮，底部对齐，用 ▁▂▃▄▅▆▇█ 四分段拼柱。
- * 已包含左侧刻度和底部时间轴。
- */
-function renderBars(values: number[], maxCols: number, rows = 4): string[] {
-	const picked = values.slice(-Math.max(1, maxCols));
+/** 把一组速率画成水平条形图（每行一轮，精确数值+时间），返回纯文本行。 */
+function renderBars(values: number[], maxRows = 12, barWidth = 28): string[] {
+	const picked = values.slice(-Math.max(1, maxRows));
 	if (picked.length === 0) return [];
 	const peak = Math.max(...picked);
 	const scale = peak > 0 ? peak : 1;
-	const levels = picked.map((v) => Math.round((v / scale) * rows * SPARK.length));
-	const COL = 1; // 每轮 1 列，数字看下面那行
-	const out: string[] = [];
-	for (let r = 0; r < rows; r++) {
-		let line = "";
-		for (const lvl of levels) {
-			const base = (rows - 1 - r) * SPARK.length;
-			const sub = lvl - base;
-			const cell = sub <= 0 ? " " : SPARK[Math.min(SPARK.length - 1, sub - 1)]!;
-			line += cell.repeat(COL);
-		}
-		const midVal = Math.round((peak * (rows - r - 0.5)) / rows);
-		const label = r === 0 ? String(Math.round(peak)) : r === Math.ceil(rows / 2) ? String(midVal) : "";
-		out.push(`${label.padStart(5)} │${line.replace(/ +$/, "")}`);
-	}
-	out.push(`  ${String(0).padStart(3)} └${"─".repeat(Math.max(1, picked.length * COL))}`);
+	const rows = picked.map((v, i) => {
+		const filled = Math.max(0, Math.min(barWidth, Math.round((v / scale) * barWidth)));
+		const bar = "█".repeat(filled) || "·";
+		return `  ${String(i + 1).padStart(2)}  ${bar.padEnd(barWidth)}  ${v.toFixed(1).padStart(6)}`;
+	});
 	const latest = picked[picked.length - 1]!;
 	const avg = picked.reduce((a, b) => a + b, 0) / picked.length;
-	out.push(`        最近 ${picked.length} 轮（旧→新）· 最新 ${latest.toFixed(1)} · 均 ${avg.toFixed(1)} · 峰 ${peak.toFixed(1)}`);
-	return out;
+	return [
+		...rows,
+		`  旧 → 新 · 最近 ${picked.length} 轮 · 最新 ${latest.toFixed(1)} · 均 ${avg.toFixed(1)} · 峰 ${peak.toFixed(1)} tok/s`,
+	];
 }
 
 /** 从 JSONL 读出最近若干轮的速率（跨会话）。 */
@@ -342,7 +330,6 @@ export default function (pi: ExtensionAPI) {
 		} else if (lastRun) {
 			const r = lastRun;
 			items.push({ label: "首字", value: fmtSec(r.ttftMs), color: ttftColor(r.ttftMs) });
-			if (r.ttfcMs) items.push({ label: "正文", value: fmtSec(r.ttfcMs), color: "muted", optional: true });
 			const trend =
 				prevTps > 0 && Math.abs(r.tps - prevTps) / prevTps >= 0.12
 					? r.tps > prevTps
@@ -351,18 +338,21 @@ export default function (pi: ExtensionAPI) {
 					: "";
 			items.push({ label: "速率", value: `${r.burst ? "≈" : ""}${r.tps.toFixed(1)} tok/s`, color: tpsColor(r.tps) });
 			if (trend) items[items.length - 1]!.value += trend;
+			// 空闲时的「最近几轮速率趋势」小折线（至少 2 轮才有意义）——放在正文/输出之前，窄屏优先保留
+			if (history.length >= 2) {
+				const hist = sparkFromRates(history, 12);
+				if (hist) items.push({ label: "趋势", value: hist, color: "accent", optional: true });
+			}
+			// 只有正文明显晚于首字（有思考阶段）时才展示，否则重复信息
+			if (r.ttfcMs && r.ttfcMs - r.ttftMs > 30) {
+				items.push({ label: "正文", value: fmtSec(r.ttfcMs), color: "muted", optional: true });
+			}
 			items.push({
 				label: "输出",
 				value: `${r.estimated ? "~" : ""}${fmtTokens(r.tokens)} tok`,
 				color: "muted",
 				optional: true,
 			});
-
-			// 空闲时的「最近几轮速率趋势」小折线（至少 2 轮才有意义）
-			if (history.length >= 2) {
-				const hist = sparkFromRates(history, SPARK_PTS);
-				if (hist) items.push({ label: "趋势", value: hist, color: "accent", optional: true });
-			}
 		} else {
 			items.push({ label: "状态", value: "等待下一次输出", color: "muted" });
 		}
@@ -607,7 +597,7 @@ export default function (pi: ExtensionAPI) {
 					);
 					// 速率趋势图（至少 3 轮才有趋势可看）
 					if (history.length >= 3) {
-						lines.push("", "速率趋势（tok/s）", ...renderBars(history, 40, 4));
+						lines.push("", "速率趋势（tok/s，最近 12 轮）", ...renderBars(history, 12, 28));
 					}
 				}
 				ctx.ui.notify(lines.join("\n"), "info");
